@@ -236,8 +236,9 @@ func (c *virtualConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
-// Close is idempotent: it wakes blocked readers/writers, closes both queues
-// and deregisters the session through onClose.
+// Close is idempotent: it wakes blocked readers/writers and closes both queues.
+// onClose then informs the daemon, which marks the session relay-closed while
+// any buffered outbox bytes remain drainable by polls (TCP half-close semantics).
 func (c *virtualConn) Close() error {
 	c.closeOnce.Do(func() {
 		close(c.closed)

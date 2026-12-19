@@ -178,6 +178,16 @@ type session struct {
 	ip        string
 	vconn     *virtualConn
 	createdAt time.Time
+
+	// relayClosed/closedAt are set (under Daemon.mu) when the relay side closes
+	// the virtual connection. The session stays registered so buffered reply
+	// bytes remain drainable by polls — mirroring TCP, where FIN does not
+	// discard data already sitting in the socket buffer (upstream closes
+	// connections right after its final frame, e.g. "pong" or "bad password").
+	// Removal happens on a terminal poll (drained + closed), an explicit client
+	// CLOSE, or the stale-session reaper.
+	relayClosed bool
+	closedAt    time.Time
 }
 
 // SessionInfo describes one live relay connection, for the CGI status op and
@@ -233,6 +243,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	errCh := make(chan error, len(d.cfg.Ports))
 	var wg sync.WaitGroup
 	for i, port := range d.cfg.Ports {
@@ -243,12 +256,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func(port string, control bool, vl *virtualListener) {
 			defer wg.Done()
-			errCh <- d.runPort(ctx, port, control, vl)
+			errCh <- d.runPort(runCtx, port, control, vl)
 		}(port, i == 0, vl)
 	}
 
 	udsErr := make(chan error, 1)
-	go func() { udsErr <- d.serveUDS(ctx) }()
+	go func() { udsErr <- d.serveUDS(runCtx) }()
+	go d.reapStaleSessions(runCtx)
 
 	select {
 	case err := <-udsErr:
@@ -342,7 +356,7 @@ func (d *Daemon) closeAllSessions() {
 	}
 	d.mu.Unlock()
 	for _, s := range sessions {
-		_ = s.vconn.Close() // fires onClose -> deregisters
+		_ = s.vconn.Close() // fires onClose; the registry dies with the daemon
 	}
 }
 
@@ -374,6 +388,36 @@ func (d *Daemon) deregister(sid string) {
 	d.mu.Lock()
 	delete(d.sessions, sid)
 	d.mu.Unlock()
+}
+
+// reapStaleSessions periodically drops sessions whose relay side closed long
+// ago and were never drained or explicitly closed. A live client converges
+// within one poll cycle (buffered data, then 410), so this only ever reclaims
+// abandoned state — e.g. a sidecar that died before its best-effort CLOSE
+// request landed. The grace period is RoomTTL; memory per stale session is
+// bounded by the outbox limit.
+func (d *Daemon) reapStaleSessions(ctx context.Context) {
+	ticker := time.NewTicker(d.cfg.RoomCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.mu.Lock()
+			reaped := 0
+			for sid, s := range d.sessions {
+				if s.relayClosed && time.Since(s.closedAt) > d.cfg.RoomTTL {
+					delete(d.sessions, sid)
+					reaped++
+				}
+			}
+			d.mu.Unlock()
+			if reaped > 0 {
+				log.Printf("crocgw daemon: reaped %d stale relay-closed session(s)", reaped)
+			}
+		}
+	}
 }
 
 // serveUDS accepts CGI requests on the Unix domain socket until ctx is done.
@@ -486,8 +530,14 @@ func (d *Daemon) dispatch(conn net.Conn, op byte, sid string, body []byte) {
 			return
 		}
 		if err := s.vconn.pushClientBytes(body, pushTimeout); err != nil {
-			log.Printf("crocgw daemon: PUSH failed sid=%s len=%d err=%v", sid, len(body), err)
-			d.writeUDSResponse(conn, gwproto.StatusErr, []byte("push failed: "+err.Error()))
+			if errors.Is(err, net.ErrClosed) {
+				// Relay side is gone: mirror write-after-FIN so the client stops
+				// sending instead of getting a generic error.
+				d.writeUDSResponse(conn, gwproto.StatusClosed, nil)
+			} else {
+				log.Printf("crocgw daemon: PUSH failed sid=%s len=%d err=%v", sid, len(body), err)
+				d.writeUDSResponse(conn, gwproto.StatusErr, []byte("push failed: "+err.Error()))
+			}
 			return
 		}
 		if debugUDS && len(body) > 0 {
@@ -499,7 +549,8 @@ func (d *Daemon) dispatch(conn net.Conn, op byte, sid string, body []byte) {
 			log.Printf("crocgw daemon[dbg]: CLOSE sid=%s", sid)
 		}
 		if s, ok := d.lookup(sid); ok {
-			_ = s.vconn.Close() // idempotent; deregisters via onClose
+			_ = s.vconn.Close() // idempotent; fires onClose (marks relay-closed)
+			d.deregister(sid)   // the client is done: drop the session outright
 		}
 		d.writeUDSResponse(conn, gwproto.StatusOK, nil)
 	case gwproto.OpPing:
@@ -533,14 +584,22 @@ func (d *Daemon) handleOpen(conn net.Conn, sid string, open gwproto.OpenBody) {
 
 	var vconn *virtualConn
 	vconn = newVirtualConn(sid, open.Port, open.IP, d.cfg.InboundLimit, d.cfg.OutboundLimit, func() {
-		d.deregister(sid)
+		// Mark relay-closed instead of deregistering: buffered replies must stay
+		// drainable by polls (TCP half-close semantics). Terminal removal happens
+		// on a drained poll, an explicit CLOSE, or the reaper.
+		d.mu.Lock()
+		if s, ok := d.sessions[sid]; ok && !s.relayClosed {
+			s.relayClosed = true
+			s.closedAt = time.Now()
+		}
+		d.mu.Unlock()
 	})
 	d.mu.Lock()
 	d.sessions[sid] = &session{sid: sid, port: open.Port, ip: open.IP, vconn: vconn, createdAt: time.Now()}
 	d.mu.Unlock()
 	if err := vl.push(vconn); err != nil {
-		// Close fires onClose, deregistering the session we just added.
-		_ = vconn.Close()
+		_ = vconn.Close() // fires onClose (marks relay-closed)
+		d.deregister(sid) // nothing to drain: drop the session outright
 		d.writeUDSResponse(conn, gwproto.StatusErr, []byte("cannot attach connection: "+err.Error()))
 		return
 	}
@@ -560,6 +619,7 @@ func (d *Daemon) handlePoll(conn net.Conn, sid string, wait time.Duration, maxBy
 	data, closedEmpty, err := s.vconn.pollRelayBytes(maxBytes, wait)
 	switch {
 	case closedEmpty:
+		d.deregister(sid) // terminal state: drained and closed, EOF-equivalent
 		if debugUDS {
 			log.Printf("crocgw daemon[dbg]: POLL drained-closed sid=%s", sid)
 		}

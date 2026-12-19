@@ -235,6 +235,55 @@ func TestPingPong(t *testing.T) {
 	}
 }
 
+// TestBufferedReplySurvivesRelayClose is the regression test for a CI race-mode
+// failure: upstream closes the connection immediately after its final frame
+// (tcp.go serve(): "got ping" -> connection.Close()). Real TCP keeps bytes
+// already buffered readable after FIN, so the peer still receives them; the
+// gateway must behave the same. Previously the session was deregistered the
+// instant the virtual connection closed, so a poll racing the close lost the
+// reply (the client saw EOF instead of pong) — deterministic under -race on CI.
+func TestBufferedReplySurvivesRelayClose(t *testing.T) {
+	stack := newStack(t, 2, nil)
+	h := cgi.Handle(cgi.Options{SocketPath: stack.udsPath})
+	const sid = "draincheck"
+
+	// comm framing (src/comm): MAGIC "croc" + uint32-LE length + payload.
+	framed := func(payload string) []byte {
+		out := append([]byte("croc"), byte(len(payload)), 0, 0, 0)
+		return append(out, []byte(payload)...)
+	}
+
+	do := func(method, target string, body []byte) (int, []byte) {
+		r := httptest.NewRequest(method, target, bytes.NewReader(body))
+		r.RemoteAddr = "203.0.113.77:54321"
+		w := httptest.NewRecorder()
+		h(w, r)
+		return w.Code, w.Body.Bytes()
+	}
+
+	if code, _ := do("GET", "/?op=open&sid="+sid+"&port="+stack.control, nil); code != http.StatusOK {
+		t.Fatalf("open: status %d", code)
+	}
+	if code, _ := do("POST", "/?op=send&sid="+sid, framed("ping")); code != http.StatusNoContent {
+		t.Fatalf("send ping: status %d", code)
+	}
+	// Upstream replies "pong" and closes the virtual connection; let that
+	// exchange finish so the poll below races nothing but the close itself.
+	time.Sleep(750 * time.Millisecond)
+
+	if code, body := do("GET", "/?op=recv&sid="+sid+"&wait=2000", nil); code != http.StatusOK || !bytes.Equal(body, framed("pong")) {
+		t.Fatalf("buffered pong lost after relay close: status %d body %q", code, body)
+	}
+	if code, _ := do("GET", "/?op=recv&sid="+sid+"&wait=1000", nil); code != http.StatusGone {
+		t.Fatalf("expected drained terminal state (410), got %d", code)
+	}
+	for _, s := range stack.daemon.Sessions() {
+		if s.SID == sid {
+			t.Fatal("session still registered after drained close")
+		}
+	}
+}
+
 // TestRemoteAddrPreservation verifies the trusted-REMOTE_ADDR chain:
 //  1. The CGI handler takes r.RemoteAddr (in production: REMOTE_ADDR) and the
 //     daemon binds the virtual connection's RemoteAddr to it — the address

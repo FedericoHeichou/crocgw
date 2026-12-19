@@ -104,7 +104,9 @@ croc receive
   every pushed chunk into queue-owned storage — callers such as `io.Copy`
   reuse their write buffers immediately after `Write` returns — and honor
   real deadline semantics (`net.Error` timeouts), which the embedded Croc
-  code depends on.
+  code depends on. Sessions whose relay side closed stay drainable until
+  empty, mirroring TCP half-close, so buffered final frames (`pong`,
+  `bad password`) are never lost to a racing poll; abandoned ones are reaped.
 * **CGI.** Stateless per request. HTTP API on a single script path:
   `?op=open&sid=&port=`, `?op=send&sid=` (POST body = bytes),
   `?op=recv&sid=&wait=<ms>` (long poll; empty 200 body = "nothing yet"),
