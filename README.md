@@ -63,13 +63,13 @@ export CROC_RELAY='127.0.0.1:9009'           # stock croc reads CROC_RELAY nativ
 
 **Client A (sender):**
 ```bash
-~/crocgw_start_client.sh &        # sidecar: listens on 127.0.0.1:9009-9012
+./crocgw_start_client.sh &        # sidecar: listens on 127.0.0.1:9009-9012
 croc send ./somefile
 ```
 
 **Client B (receiver):**
 ```bash
-~/crocgw_start_client.sh &
+./crocgw_start_client.sh &
 croc receive
 ```
 
