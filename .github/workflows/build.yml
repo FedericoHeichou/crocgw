@@ -1,0 +1,104 @@
+name: build
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
+
+env:
+  CGO_ENABLED: '0'
+
+jobs:
+  build:
+    name: Build & test
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "Not gofmt-clean:"
+            echo "$out"
+            exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: build
+        run: go build ./...
+
+      - name: static binary (linux/amd64)
+        run: |
+          GOOS=linux GOARCH=amd64 go build \
+            -trimpath -ldflags='-s -w' \
+            -o crocgw .
+
+      - name: tests (unit + integration)
+        run: go test -timeout 20m ./...
+
+      - name: race detector
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -timeout 20m ./...
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crocgw-linux-amd64
+          path: crocgw
+
+  release:
+    name: Release binaries
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: tests (unit + integration)
+        run: go test -timeout 20m ./...
+
+      - name: build linux/amd64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o crocgw-linux-amd64 .
+
+      - name: build linux/arm64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags='-s -w' -o crocgw-linux-arm64 .
+
+      - name: checksums
+        run: sha256sum crocgw-linux-amd64 crocgw-linux-arm64 > checksums.txt
+
+      - name: upload to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          gh release upload "$RELEASE_TAG" \
+            crocgw-linux-amd64 \
+            crocgw-linux-arm64 \
+            checksums.txt \
+            --clobber
